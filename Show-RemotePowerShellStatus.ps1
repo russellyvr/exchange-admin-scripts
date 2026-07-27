@@ -2,17 +2,24 @@
 
 <#
 .SYNOPSIS
-    Read-only audit of Exchange remote PowerShell access across an
-    on-premises Exchange organization.
+    Read-only audit of who can open an Exchange PowerShell session - works
+    against Exchange Online or an on-premises Exchange organization.
 
 .DESCRIPTION
-    Reports how many accounts hold the RemotePowerShellEnabled flag, then
-    lists every account that still has it set to $true.
+    Reports how many accounts hold the PowerShell access flag, then lists
+    every account that still has it set to $true.
 
-    RemotePowerShellEnabled is the per-account gate controlling whether a
-    user may open an Exchange PowerShell session. It is enabled by default
-    on every user account, so most organizations carry hundreds of accounts
-    holding access they never use.
+    The flag has two names for the same value. Exchange Online calls it
+    EXOModuleEnabled; on-premises Exchange calls it RemotePowerShellEnabled.
+    Microsoft renamed it in the cloud after REST API connections replaced the
+    remote PowerShell (RPS) protocol in October 2023, and documents that the
+    two property values are always the same. This script probes for
+    EXOModuleEnabled and falls back to RemotePowerShellEnabled, so the same
+    run works in either environment and tells you which name it used.
+
+    Either way it is the per-account gate controlling whether a user may open
+    an Exchange PowerShell session. It is enabled by default on every account,
+    so most organizations carry hundreds holding access they never use.
 
     The flag is an access gate, not a permission grant. Setting it to $false
     blocks the session but removes no Active Directory rights, assigns no
@@ -50,8 +57,24 @@
     consumption; the Format-Table calls are terminal by design.
 
 .NOTES
-    REQUIREMENTS
-    ------------
+    REQUIREMENTS - EXCHANGE ONLINE
+    -----------------------------
+    Host shell   : Exchange Online PowerShell.
+
+                     Install-Module ExchangeOnlineManagement
+                     Connect-ExchangeOnline
+
+    PowerShell   : Every version of the ExchangeOnlineManagement module is
+                   supported in Windows PowerShell 5.1. On PowerShell 7 the
+                   floor tracks the module - 3.10.0 or later needs 7.6.0+,
+                   3.5.0 to 3.9.2 need 7.4.0+, 3.0.0 to 3.4.0 need 7.2.0+.
+
+    Permissions  : Organization Management or Recipient Management, or the
+                   Exchange Administrator role. Read-only is enough for this
+                   script; no write permission is needed.
+
+    REQUIREMENTS - ON-PREMISES EXCHANGE
+    -----------------------------------
     Host shell   : Exchange Management Shell (EMS) on an Exchange server,
                    OR a Windows PowerShell session with an imported remote
                    PowerShell session to an Exchange server:
@@ -76,13 +99,14 @@
                    Organization Management role group is sufficient; no
                    write permission is needed.
 
-    EXCHANGE ONLINE
-    ---------------
-    Exchange Online exposes the equivalent state as EXOModuleEnabled. Its
-    value always mirrors RemotePowerShellEnabled, and the OPATH -Filter
-    parameter on Get-User still requires the RemotePowerShellEnabled
-    property name. This script's -Filter usage therefore works against
-    Exchange Online unchanged, though the account population differs.
+    WHY THE -Filter STRING KEEPS THE OLD NAME
+    -----------------------------------------
+    Microsoft documents that EXOModuleEnabled is not available to use with
+    the -Filter parameter on Get-User, while RemotePowerShellEnabled is, and
+    that the two values are always the same. -Filter is evaluated server-side
+    in OPATH, so the detail listing below deliberately keeps the older
+    property name regardless of which name the summary reports. It resolves
+    correctly in both environments.
 
     WHY -ResultSize Unlimited
     -------------------------
@@ -93,7 +117,7 @@
 
     Author  : Russell Adams
     License : MIT
-    Version : 1.0.0
+    Version : 1.1.0
 #>
 
 # CmdletBinding gives the script the common parameters (-Verbose, -Debug,
@@ -123,8 +147,35 @@ $ErrorActionPreference = 'Continue'
 # -ErrorAction SilentlyContinue suppresses the CommandNotFoundException so
 # the if-statement can evaluate the $null result itself.
 if (-not (Get-Command Get-User -ErrorAction SilentlyContinue)) {
-    throw 'Get-User not found. Open the Exchange Management Shell, or import a remote PowerShell session to an Exchange server, and run this script again.'
+    throw 'Get-User not found. Run Connect-ExchangeOnline for Exchange Online, or open the Exchange Management Shell (or import a remote PowerShell session to an Exchange server) for on-premises, then run this script again.'
 }
+
+# -------------------------------------------------------------------------
+# Which name does this environment use?
+# -------------------------------------------------------------------------
+# Exchange Online renamed the flag to EXOModuleEnabled; on-premises Exchange
+# still calls it RemotePowerShellEnabled. Microsoft documents that the two
+# values are always the same, so either name gives the same answer -- but only
+# one of them EXISTS on any given object, and grouping by a property that
+# isn't there silently buckets every account under a blank name.
+#
+# Probing one object is cheaper and more honest than guessing from the shell
+# type. -ResultSize 1 keeps the probe to a single round trip.
+$probe = Get-User -ResultSize 1
+
+if (-not $probe) {
+    throw 'Get-User returned no objects. Confirm the connection is live and the account can read directory objects.'
+}
+
+$flagProperty =
+    if ($probe.PSObject.Properties.Name -contains 'EXOModuleEnabled') {
+        'EXOModuleEnabled'
+    } else {
+        'RemotePowerShellEnabled'
+    }
+
+Write-Host ''
+Write-Host "Reporting on: $flagProperty" -ForegroundColor Cyan
 
 # -------------------------------------------------------------------------
 # Summary - enabled vs disabled counts
@@ -135,10 +186,11 @@ if (-not (Get-Command Get-User -ErrorAction SilentlyContinue)) {
 #       Retrieves every user object in the organization. Without
 #       -ResultSize the cmdlet silently caps at 1000 (see .NOTES).
 #
-#   Group-Object RemotePowerShellEnabled
-#       Buckets the accounts into True and False groups. Group-Object
-#       returns GroupInfo objects whose .Name holds the property value that
-#       defined the bucket -- here, the string "True" or "False".
+#   Group-Object $flagProperty
+#       Buckets the accounts into True and False groups, using whichever
+#       property name this environment exposes. Group-Object returns
+#       GroupInfo objects whose .Name holds the property value that defined
+#       the bucket -- here, the string "True" or "False".
 #
 #   Select-Object @{n='Enabled';e={$_.Name}}, Count
 #       Renames GroupInfo.Name to 'Enabled' via a calculated property, so
@@ -151,9 +203,8 @@ if (-not (Get-Command Get-User -ErrorAction SilentlyContinue)) {
 #   Format-Table -AutoSize
 #       Sizes columns to content. Format-* must be last in a pipeline; its
 #       output is display formatting, not reusable objects.
-Write-Host ''
 Get-User -ResultSize Unlimited |
-    Group-Object RemotePowerShellEnabled |
+    Group-Object $flagProperty |
     Select-Object @{ n = 'Enabled'; e = { $_.Name } }, Count |
     Sort-Object Enabled |
     Format-Table -AutoSize
@@ -169,6 +220,12 @@ if ($CountOnly) { return }
 # The -Filter parameter uses OPATH syntax and is evaluated server-side, so
 # only the enabled accounts cross the wire. This is materially faster than
 # retrieving every user and filtering locally with Where-Object.
+#
+# The property name here stays RemotePowerShellEnabled even when the summary
+# above reported EXOModuleEnabled. Microsoft documents that EXOModuleEnabled
+# is not available to use with -Filter on Get-User, and that the two values
+# are always the same -- so the older name is the correct one to filter on in
+# both environments. This is not an oversight; do not "fix" it.
 #
 # The filter string is SINGLE-QUOTED deliberately. Single quotes stop
 # PowerShell from expanding $true into the literal string "True" before the
